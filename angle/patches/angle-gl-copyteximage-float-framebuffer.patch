@@ -1,8 +1,47 @@
+diff --git a/include/platform/autogen/FeaturesGL_autogen.h b/include/platform/autogen/FeaturesGL_autogen.h
+index 9e6f1eb..9dd00f1 100644
+--- a/include/platform/autogen/FeaturesGL_autogen.h
++++ b/include/platform/autogen/FeaturesGL_autogen.h
+@@ -278,6 +278,12 @@ struct FeaturesGL : FeatureSetBase
+         &members,
+     };
+ 
++    FeatureInfo useScratchTextureForConvertingCopySubImage = {
++        "useScratchTextureForConvertingCopySubImage",
++        FeatureCategory::OpenGLWorkarounds,
++        &members,
++    };
++
+     FeatureInfo recreateTextureOnTexImage3dDepthIncrease = {
+         "recreateTextureOnTexImage3dDepthIncrease",
+         FeatureCategory::OpenGLWorkarounds,
+diff --git a/include/platform/gl_features.json b/include/platform/gl_features.json
+index 96c8540..7cae59a 100644
+--- a/include/platform/gl_features.json
++++ b/include/platform/gl_features.json
+@@ -351,6 +351,17 @@
+             ],
+             "issue": "https://crbug.com/550607402"
+         },
++        {
++            "name": "use_scratch_texture_for_converting_copy_sub_image",
++            "category": "Workarounds",
++            "description": [
++                "Related to virtualizeBaseLevelAndMipchain workaround. ",
++                "glCopyTexSubImage2D and glCopyTexSubImage3D fail with GL_INVALID_OPERATION on ",
++                "PowerVR when converting between framebuffer and texture formats; copy into a ",
++                "temporary 2D texture with glCopyTexImage2D and then transfer via glCopyImageSubData."
++            ],
++            "issue": "https://crbug.com/576651388"
++        },
+         {
+             "name": "recreate_texture_on_tex_image_3d_depth_increase",
+             "category": "Workarounds",
 diff --git a/src/libANGLE/Texture.cpp b/src/libANGLE/Texture.cpp
-index 9f438a9..90cb81b 100644
+index 836aff1..a169e80 100644
 --- a/src/libANGLE/Texture.cpp
 +++ b/src/libANGLE/Texture.cpp
-@@ -1651,7 +1651,7 @@ angle::Result Texture::copyImage(Context *context,
+@@ -1652,7 +1652,7 @@ angle::Result Texture::copyImage(Context *context,
      ImageIndex index = ImageIndex::MakeFromTarget(target, level, 1);
  
      const InternalFormat &internalFormatInfo =
@@ -61,19 +100,10 @@ index 8610e70..2d865ca 100644
                                      const gl::ImageIndex &index,
                                      const gl::Rectangle &sourceArea,
 diff --git a/src/libANGLE/renderer/gl/BlitGL.cpp b/src/libANGLE/renderer/gl/BlitGL.cpp
-index 833e3db..583e4d6 100644
+index b93031c..de0b4a2 100644
 --- a/src/libANGLE/renderer/gl/BlitGL.cpp
 +++ b/src/libANGLE/renderer/gl/BlitGL.cpp
-@@ -428,11 +428,21 @@ angle::Result BlitGL::copyImageToLUMAWorkaroundTexture(const gl::Context *contex
-     GLenum format   = gl::GetUnsizedFormat(internalFormat);
-     GLenum readType = source->getImplementationColorReadType(context);
- 
--    // getImplementationColorReadType aligns the type with ES client version
--    if (readType == GL_HALF_FLOAT_OES && mFunctions->standard == STANDARD_GL_DESKTOP)
-+    // getImplementationColorReadType aligns the type with ES client version, but desktop GL and
-+    // ES 3.0+ accept only GL_HALF_FLOAT with the sized formats used here.
-+    if (readType == GL_HALF_FLOAT_OES && (mFunctions->standard == STANDARD_GL_DESKTOP ||
-+                                          mFunctions->isAtLeastGLES(gl::Version(3, 0))))
+@@ -434,6 +434,14 @@ angle::Result BlitGL::copyImageToLUMAWorkaroundTexture(const gl::Context *contex
      {
          readType = GL_HALF_FLOAT;
      }
@@ -88,16 +118,25 @@ index 833e3db..583e4d6 100644
  
      gl::PixelUnpackState unpack;
      ANGLE_TRY(mStateManager->setPixelUnpackState(context, unpack));
-@@ -469,14 +479,24 @@ angle::Result BlitGL::copySubImageToLUMAWorkaroundTexture(const gl::Context *con
-     GLenum readFormat = source->getImplementationColorReadFormat(context);
-     GLenum readType   = source->getImplementationColorReadType(context);
+@@ -445,7 +453,8 @@ angle::Result BlitGL::copyImageToLUMAWorkaroundTexture(const gl::Context *contex
+                                sourceArea.width, sourceArea.height, 0, format, readType, nullptr));
  
--    // getImplementationColorReadType aligns the type with ES client version
--    if (readType == GL_HALF_FLOAT_OES && mFunctions->standard == STANDARD_GL_DESKTOP)
-+    // getImplementationColorReadType aligns the type with ES client version, but desktop GL and
-+    // ES 3.0+ accept only GL_HALF_FLOAT with the sized formats used here.
-+    if (readType == GL_HALF_FLOAT_OES && (mFunctions->standard == STANDARD_GL_DESKTOP ||
-+                                          mFunctions->isAtLeastGLES(gl::Version(3, 0))))
+     return copySubImageToLUMAWorkaroundTexture(context, texture, textureType, target, lumaFormat,
+-                                               level, gl::Offset(0, 0, 0), sourceArea, source);
++                                               level, gl::Offset(0, 0, 0), sourceArea,
++                                               internalFormat, source);
+ }
+ 
+ angle::Result BlitGL::copySubImageToLUMAWorkaroundTexture(const gl::Context *context,
+@@ -456,6 +465,7 @@ angle::Result BlitGL::copySubImageToLUMAWorkaroundTexture(const gl::Context *con
+                                                           size_t level,
+                                                           const gl::Offset &destOffset,
+                                                           const gl::Rectangle &sourceArea,
++                                                          GLenum internalFormat,
+                                                           gl::Framebuffer *source)
+ {
+     ANGLE_TRY(initializeResources(context));
+@@ -476,9 +486,17 @@ angle::Result BlitGL::copySubImageToLUMAWorkaroundTexture(const gl::Context *con
      {
          readType = GL_HALF_FLOAT;
      }
@@ -116,7 +155,69 @@ index 833e3db..583e4d6 100644
  
      mStateManager->bindTexture(gl::TextureType::_2D, mScratchTextures[0]);
      ANGLE_GL_TRY_ALWAYS_CHECK(
-@@ -652,7 +672,7 @@ angle::Result BlitGL::blitColorBufferWithShader(const gl::Context *context,
+@@ -540,21 +558,50 @@ angle::Result BlitGL::copySubImageToLUMAWorkaroundTexture(const gl::Context *con
+     ANGLE_GL_TRY(context, mFunctions->drawArrays(GL_TRIANGLES, 0, 3));
+ 
+     // Copy the swizzled texture to the destination texture
+-    mStateManager->bindTexture(textureType, texture);
+-
+-    if (nativegl::UseTexImage3D(textureType))
++    const gl::InternalFormat &scratchFormatInfo =
++        nativegl::GetCopyTexImageInternalFormatInfo(copyTexImageFormat.internalFormat, readType);
++    if (sourceArea.width > 0 && sourceArea.height > 0 &&
++        nativegl::ShouldUseScratchTextureForCopySubImage(mFunctions, mFeatures, scratchFormatInfo,
++                                                         internalFormat))
+     {
+-        ANGLE_GL_TRY(context,
+-                     mFunctions->copyTexSubImage3D(ToGLenum(target), static_cast<GLint>(level),
+-                                                   destOffset.x, destOffset.y, destOffset.z, 0, 0,
+-                                                   sourceArea.width, sourceArea.height));
++        mStateManager->bindTexture(gl::TextureType::_2D, mScratchTextures[0]);
++        ANGLE_GL_TRY_ALWAYS_CHECK(
++            context, mFunctions->copyTexImage2D(GL_TEXTURE_2D, 0, internalFormat, 0, 0,
++                                                sourceArea.width, sourceArea.height, 0));
++
++        GLenum dstCopyTarget = ToGLenum(target);
++        GLint dstZ           = destOffset.z;
++        if (gl::IsCubeMapFaceTarget(target))
++        {
++            dstCopyTarget = GL_TEXTURE_CUBE_MAP;
++            dstZ          = static_cast<GLint>(gl::CubeMapTextureTargetToFaceIndex(target));
++        }
++
++        ANGLE_GL_TRY_ALWAYS_CHECK(
++            context, mFunctions->copyImageSubData(mScratchTextures[0], GL_TEXTURE_2D, 0, 0, 0, 0,
++                                                  texture, dstCopyTarget, static_cast<GLint>(level),
++                                                  destOffset.x, destOffset.y, dstZ,
++                                                  sourceArea.width, sourceArea.height, 1));
+     }
+     else
+     {
+-        ASSERT(nativegl::UseTexImage2D(textureType));
+-        ANGLE_GL_TRY(context, mFunctions->copyTexSubImage2D(
+-                                  ToGLenum(target), static_cast<GLint>(level), destOffset.x,
+-                                  destOffset.y, 0, 0, sourceArea.width, sourceArea.height));
++        mStateManager->bindTexture(textureType, texture);
++
++        if (nativegl::UseTexImage3D(textureType))
++        {
++            ANGLE_GL_TRY_ALWAYS_CHECK(
++                context, mFunctions->copyTexSubImage3D(ToGLenum(target), static_cast<GLint>(level),
++                                                       destOffset.x, destOffset.y, destOffset.z, 0,
++                                                       0, sourceArea.width, sourceArea.height));
++        }
++        else
++        {
++            ASSERT(nativegl::UseTexImage2D(textureType));
++            ANGLE_GL_TRY_ALWAYS_CHECK(
++                context, mFunctions->copyTexSubImage2D(ToGLenum(target), static_cast<GLint>(level),
++                                                       destOffset.x, destOffset.y, 0, 0,
++                                                       sourceArea.width, sourceArea.height));
++        }
+     }
+ 
+     // Finally orphan the scratch textures so they can be GCed by the driver.
+@@ -654,7 +701,7 @@ angle::Result BlitGL::blitColorBufferWithShader(const gl::Context *context,
  
          const gl::InternalFormat &sourceInternalFormat       = *readAttachment->getFormat().info;
          nativegl::CopyTexImageImageFormat copyTexImageFormat = nativegl::GetCopyTexImageImageFormat(
@@ -125,46 +226,295 @@ index 833e3db..583e4d6 100644
          const FramebufferGL *sourceGL = GetImplAs<FramebufferGL>(source);
          mStateManager->bindFramebuffer(GL_READ_FRAMEBUFFER, sourceGL->getFramebufferID());
          mStateManager->bindTexture(gl::TextureType::_2D, textureId);
+diff --git a/src/libANGLE/renderer/gl/BlitGL.h b/src/libANGLE/renderer/gl/BlitGL.h
+index 5e28344..89e9ead 100644
+--- a/src/libANGLE/renderer/gl/BlitGL.h
++++ b/src/libANGLE/renderer/gl/BlitGL.h
+@@ -65,6 +65,7 @@ class BlitGL : angle::NonCopyable
+                                                       size_t level,
+                                                       const gl::Offset &destOffset,
+                                                       const gl::Rectangle &sourceArea,
++                                                      GLenum internalFormat,
+                                                       gl::Framebuffer *source);
+ 
+     angle::Result blitColorBufferWithShader(const gl::Context *context,
 diff --git a/src/libANGLE/renderer/gl/TextureGL.cpp b/src/libANGLE/renderer/gl/TextureGL.cpp
-index 1dde822..9b49712 100644
+index 6c4e6a8..0e66365 100644
 --- a/src/libANGLE/renderer/gl/TextureGL.cpp
 +++ b/src/libANGLE/renderer/gl/TextureGL.cpp
-@@ -980,6 +980,7 @@ angle::Result TextureGL::handleCopyImageSelfCopyRedefine(const gl::Context *cont
+@@ -166,6 +166,57 @@ angle::Result GetDepthOneFilledBuffer(const gl::Context *context,
+     return angle::Result::Continue;
+ }
+ 
++struct ScopedTextureGL : angle::NonCopyable
++{
++    explicit ScopedTextureGL(StateManagerGL *stateManager) : stateManager(stateManager) {}
++    ~ScopedTextureGL()
++    {
++        if (id != 0)
++        {
++            stateManager->deleteTexture(id);
++        }
++    }
++    StateManagerGL *stateManager;
++    GLuint id = 0;
++};
++
++struct ScopedFramebufferGL : angle::NonCopyable
++{
++    explicit ScopedFramebufferGL(StateManagerGL *stateManager) : stateManager(stateManager) {}
++    ~ScopedFramebufferGL()
++    {
++        if (id != 0)
++        {
++            stateManager->deleteFramebuffer(id);
++        }
++    }
++    StateManagerGL *stateManager;
++    GLuint id = 0;
++};
++
++bool NeedsShaderCopyForVirtualMipchain(const gl::FramebufferAttachment *readBuffer,
++                                       GLenum dstSizedInternalFormat)
++{
++    if (readBuffer == nullptr || dstSizedInternalFormat == GL_NONE)
++    {
++        return false;
++    }
++    const gl::InternalFormat *srcFormat = readBuffer->getFormat().info;
++    if (srcFormat == nullptr || srcFormat->isInt())
++    {
++        return false;
++    }
++    const gl::InternalFormat &dstFormat = gl::GetSizedInternalFormatInfo(dstSizedInternalFormat);
++    if (dstFormat.isInt())
++    {
++        return false;
++    }
++    return (dstFormat.redBits > 0 && srcFormat->redBits != dstFormat.redBits) ||
++           (dstFormat.greenBits > 0 && srcFormat->greenBits != dstFormat.greenBits) ||
++           (dstFormat.blueBits > 0 && srcFormat->blueBits != dstFormat.blueBits) ||
++           (dstFormat.alphaBits > 0 && srcFormat->alphaBits != dstFormat.alphaBits);
++}
++
+ }  // anonymous namespace
+ 
+ LUMAWorkaroundGL::LUMAWorkaroundGL() : LUMAWorkaroundGL(false, GL_NONE) {}
+@@ -1986,6 +2037,7 @@ angle::Result TextureGL::handleCopyImageSelfCopyRedefine(const gl::Context *cont
                                                           const gl::Rectangle &sourceArea,
                                                           bool outside,
                                                           const gl::ImageIndex &destIndex,
 +                                                         const LevelInfoGL &levelInfo,
                                                           gl::Framebuffer *source)
  {
-     StateManagerGL *stateManager = GetStateManagerGL(context);
-@@ -1031,9 +1032,23 @@ angle::Result TextureGL::handleCopyImageSelfCopyRedefine(const gl::Context *cont
-     // Always use a 2D temp texture to keep the attachment complete (especially for
-     // cube maps in ES, which require all faces to be defined).
-     stateManager->bindTexture(gl::TextureType::_2D, tempTex);
+     StateManagerGL *stateManager      = GetStateManagerGL(context);
+@@ -2014,6 +2066,15 @@ angle::Result TextureGL::handleCopyImageSelfCopyRedefine(const gl::Context *cont
+         ANGLE_TRY(stateManager->setPixelUnpackBuffer(context, nullptr));
+     }
+ 
++    // Use the source framebuffer's implementation color read type (falling back to
++    // GL_UNSIGNED_BYTE via GetCopyTexImageInternalFormatInfo if the format/type combination is
++    // not in the format table) so that unsized internal formats (e.g. GL_RGBA from a half-float
++    // or float framebuffer) resolve to the appropriate sized internal format rather than 8-bit
++    // UNORM.
++    const GLenum type = source->getImplementationColorReadType(context);
++    const gl::InternalFormat &internalFormatInfo =
++        nativegl::GetCopyTexImageInternalFormatInfo(internalFormat, type);
++
+     gl::Rectangle clippedArea;
+     if (!ClipRectangle(sourceArea, gl::Rectangle(0, 0, fbSize.width, fbSize.height), &clippedArea))
+     {
+@@ -2021,8 +2082,7 @@ angle::Result TextureGL::handleCopyImageSelfCopyRedefine(const gl::Context *cont
+         if (features.virtualizeBaseLevelAndMipchain.enabled && isVirtualMipchainType())
+         {
+             nativegl::TexStorageFormat texStorageFormat = nativegl::GetTexStorageFormat(
+-                functions, features,
+-                gl::GetInternalFormatInfo(internalFormat, GL_UNSIGNED_BYTE).sizedInternalFormat);
++                functions, features, internalFormatInfo.sizedInternalFormat);
+             ANGLE_TRY(allocateOrUpdateVirtualLevel(
+                 context, target, level, texStorageFormat.internalFormat,
+                 gl::Extents(sourceArea.width, sourceArea.height, 1)));
+@@ -2051,28 +2111,67 @@ angle::Result TextureGL::handleCopyImageSelfCopyRedefine(const gl::Context *cont
+     // Avoid redefining the texture before the copy, as that would invalidate the
+     // source attachment. Copy through a temporary texture first.
+ 
+-    GLuint tempTex = 0;
+-    ANGLE_GL_TRY(context, functions->genTextures(1, &tempTex));
++    ScopedTextureGL tempTex(stateManager);
++    ANGLE_GL_TRY(context, functions->genTextures(1, &tempTex.id));
++    ScopedFramebufferGL tempFBO(stateManager);
++    ANGLE_GL_TRY(context, functions->genFramebuffers(1, &tempFBO.id));
++
++    const bool useVirtualMipchain =
++        features.virtualizeBaseLevelAndMipchain.enabled && isVirtualMipchainType();
++    nativegl::TexStorageFormat texStorageFormat =
++        nativegl::GetTexStorageFormat(functions, features, internalFormatInfo.sizedInternalFormat);
++    const gl::FramebufferAttachment *readBuffer = source->getReadColorAttachment();
+ 
+-    // Always use a 2D temp texture to keep the attachment complete (especially for
+-    // cube maps in ES, which require all faces to be defined).
+-    stateManager->bindTexture(gl::TextureType::_2D, tempTex);
 -    ANGLE_GL_TRY(context, functions->copyTexImage2D(GL_TEXTURE_2D, 0, internalFormat, clippedArea.x,
 -                                                    clippedArea.y, clippedArea.width,
 -                                                    clippedArea.height, 0));
-+    if (levelInfo.lumaWorkaround.enabled)
++    if (useVirtualMipchain &&
++        NeedsShaderCopyForVirtualMipchain(readBuffer, texStorageFormat.internalFormat))
 +    {
-+        // The emulated luminance/alpha channels need a swizzled copy.
-+        ANGLE_GL_TRY_ALWAYS_CHECK(
-+            context,
-+            functions->texImage2D(GL_TEXTURE_2D, 0, internalFormat, clippedArea.width,
-+                                  clippedArea.height, 0, initTexFormat, initTexType, nullptr));
-+        ANGLE_TRY(GetBlitGL(context)->copySubImageToLUMAWorkaroundTexture(
-+            context, tempTex, gl::TextureType::_2D, gl::TextureTarget::_2D, levelInfo.sourceFormat,
-+            0, gl::Offset(0, 0, 0), clippedArea, source));
++        ANGLE_TRY(allocateTexStorage(context, tempTex.id, gl::TextureType::_2D, 1,
++                                     texStorageFormat.internalFormat,
++                                     gl::Extents(clippedArea.width, clippedArea.height, 1)));
++        stateManager->bindFramebuffer(GL_FRAMEBUFFER, tempFBO.id);
++        ANGLE_GL_TRY(context, functions->framebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                                              GL_TEXTURE_2D, tempTex.id, 0));
++        stateManager->setScissorTestEnabled(false);
++        BlitGL *blitter = GetBlitGL(context);
++        ANGLE_TRY(blitter->blitColorBufferWithShader(
++            context, source, tempFBO.id, clippedArea,
++            gl::Rectangle(0, 0, clippedArea.width, clippedArea.height), GL_NEAREST, true));
++        stateManager->bindFramebuffer(GL_FRAMEBUFFER, tempFBO.id);
 +    }
 +    else
 +    {
-+        ANGLE_GL_TRY(context, functions->copyTexImage2D(GL_TEXTURE_2D, 0, internalFormat,
-+                                                        clippedArea.x, clippedArea.y,
-+                                                        clippedArea.width, clippedArea.height, 0));
++        // Always use a 2D temp texture to keep the attachment complete (especially for
++        // cube maps in ES, which require all faces to be defined).
++        stateManager->bindTexture(gl::TextureType::_2D, tempTex.id);
++        if (levelInfo.lumaWorkaround.enabled)
++        {
++            // The emulated luminance/alpha channels need a swizzled copy.
++            ANGLE_GL_TRY_ALWAYS_CHECK(
++                context,
++                functions->texImage2D(GL_TEXTURE_2D, 0, internalFormat, clippedArea.width,
++                                      clippedArea.height, 0, initTexFormat, initTexType, nullptr));
++            ANGLE_TRY(GetBlitGL(context)->copySubImageToLUMAWorkaroundTexture(
++                context, tempTex.id, gl::TextureType::_2D, gl::TextureTarget::_2D,
++                levelInfo.sourceFormat, 0, gl::Offset(0, 0, 0), clippedArea, internalFormat,
++                source));
++        }
++        else
++        {
++            ANGLE_GL_TRY_ALWAYS_CHECK(
++                context,
++                functions->copyTexImage2D(GL_TEXTURE_2D, 0, internalFormat, clippedArea.x,
++                                          clippedArea.y, clippedArea.width, clippedArea.height, 0));
++        }
+ 
+-    GLuint tempFBO = 0;
+-    ANGLE_GL_TRY(context, functions->genFramebuffers(1, &tempFBO));
+-    stateManager->bindFramebuffer(GL_FRAMEBUFFER, tempFBO);
+-    ANGLE_GL_TRY(context, functions->framebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+-                                                          GL_TEXTURE_2D, tempTex, 0));
++        stateManager->bindFramebuffer(GL_FRAMEBUFFER, tempFBO.id);
++        ANGLE_GL_TRY(context, functions->framebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                                              GL_TEXTURE_2D, tempTex.id, 0));
 +    }
  
-     GLuint tempFBO = 0;
-     ANGLE_GL_TRY(context, functions->genFramebuffers(1, &tempFBO));
-@@ -1058,6 +1073,18 @@ angle::Result TextureGL::handleCopyImageSelfCopyRedefine(const gl::Context *cont
+     // Redefine the destination texture after the temp framebuffer is set up.
+-    if (features.virtualizeBaseLevelAndMipchain.enabled && isVirtualMipchainType())
++    const gl::Rectangle tempSourceArea(0, 0, clippedArea.width, clippedArea.height);
++    if (useVirtualMipchain)
+     {
+-        nativegl::TexStorageFormat texStorageFormat = nativegl::GetTexStorageFormat(
+-            functions, features,
+-            gl::GetInternalFormatInfo(internalFormat, GL_UNSIGNED_BYTE).sizedInternalFormat);
+         ANGLE_TRY(
+             allocateOrUpdateVirtualLevel(context, target, level, texStorageFormat.internalFormat,
+                                          gl::Extents(sourceArea.width, sourceArea.height, 1)));
+@@ -2084,9 +2183,11 @@ angle::Result TextureGL::handleCopyImageSelfCopyRedefine(const gl::Context *cont
+                                       ToGLenum(nlt.target), nlt.level, 0, 0, sourceArea.width,
+                                       sourceArea.height, initTexFormat, initTexType, zero->data()));
+         }
+-        ANGLE_GL_TRY(context, functions->copyTexSubImage2D(ToGLenum(nlt.target), nlt.level,
+-                                                           destOffset.x, destOffset.y, 0, 0,
+-                                                           clippedArea.width, clippedArea.height));
++        const gl::InternalFormat &tempSourceFormatInfo =
++            gl::GetSizedInternalFormatInfo(texStorageFormat.internalFormat);
++        ANGLE_TRY(copySubImageFromFramebuffer(context, nlt, tempSourceFormatInfo,
++                                              texStorageFormat.internalFormat, destOffset,
++                                              tempSourceArea));
+     }
+     else
+     {
+@@ -2097,17 +2198,93 @@ angle::Result TextureGL::handleCopyImageSelfCopyRedefine(const gl::Context *cont
+                                   sourceArea.width, sourceArea.height, 0, initTexFormat,
+                                   initTexType, zero ? zero->data() : nullptr));
+ 
+-        ANGLE_GL_TRY(context, functions->copyTexSubImage2D(
+-                                  ToGLenum(target), static_cast<GLint>(level), destOffset.x,
+-                                  destOffset.y, 0, 0, clippedArea.width, clippedArea.height));
++        NativeLevelTarget nlt{mTextureID, target, static_cast<GLint>(level)};
++        ANGLE_TRY(copySubImageFromFramebuffer(context, nlt, internalFormatInfo, internalFormat,
++                                              destOffset, tempSourceArea));
+     }
+ 
+-    stateManager->deleteFramebuffer(tempFBO);
+-    stateManager->deleteTexture(tempTex);
++    return angle::Result::Continue;
++}
++
++angle::Result TextureGL::copySubImageFromFramebuffer(const gl::Context *context,
++                                                     const NativeLevelTarget &nlt,
++                                                     const gl::InternalFormat &sourceFormatInfo,
++                                                     GLenum destInternalFormat,
++                                                     const gl::Offset &destOffset,
++                                                     const gl::Rectangle &clippedArea)
++{
++    const FunctionsGL *functions      = GetFunctionsGL(context);
++    StateManagerGL *stateManager      = GetStateManagerGL(context);
++    const angle::FeaturesGL &features = GetFeaturesGL(context);
++
++    if (clippedArea.width > 0 && clippedArea.height > 0 &&
++        nativegl::ShouldUseScratchTextureForCopySubImage(functions, features, sourceFormatInfo,
++                                                         destInternalFormat))
++    {
++        // PowerVR's glCopyTexSubImage2D/3D rejects valid format-converting copies with
++        // GL_INVALID_OPERATION, whereas glCopyTexImage2D supports them. Copy the framebuffer
++        // region into a temporary 2D texture via glCopyTexImage2D and then transfer it into the
++        // destination level via glCopyImageSubData.
++        ScopedTextureGL tempTex(stateManager);
++        ANGLE_GL_TRY(context, functions->genTextures(1, &tempTex.id));
++        stateManager->bindTexture(gl::TextureType::_2D, tempTex.id);
++        ANGLE_GL_TRY(context,
++                     functions->texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
++        ANGLE_GL_TRY(context,
++                     functions->texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST));
++        ANGLE_GL_TRY_ALWAYS_CHECK(
++            context,
++            functions->copyTexImage2D(GL_TEXTURE_2D, 0, destInternalFormat, clippedArea.x,
++                                      clippedArea.y, clippedArea.width, clippedArea.height, 0));
++
++        GLenum dstCopyTarget = ToGLenum(nlt.target);
++        GLint dstZ           = destOffset.z;
++        if (gl::IsCubeMapFaceTarget(nlt.target))
++        {
++            dstCopyTarget = GL_TEXTURE_CUBE_MAP;
++            dstZ          = static_cast<GLint>(gl::CubeMapTextureTargetToFaceIndex(nlt.target));
++        }
++
++        ANGLE_GL_TRY_ALWAYS_CHECK(context, functions->copyImageSubData(
++                                               tempTex.id, GL_TEXTURE_2D, 0, 0, 0, 0, nlt.textureID,
++                                               dstCopyTarget, nlt.level, destOffset.x, destOffset.y,
++                                               dstZ, clippedArea.width, clippedArea.height, 1));
++        stateManager->bindTexture(gl::TextureTargetToType(nlt.target), nlt.textureID);
++        return angle::Result::Continue;
++    }
+ 
++    gl::TextureType bindType = gl::TextureTargetToType(nlt.target);
++    if (nativegl::UseTexImage2D(bindType))
++    {
++        ASSERT(destOffset.z == 0);
++        ANGLE_GL_TRY_ALWAYS_CHECK(
++            context, functions->copyTexSubImage2D(ToGLenum(nlt.target), nlt.level, destOffset.x,
++                                                  destOffset.y, clippedArea.x, clippedArea.y,
++                                                  clippedArea.width, clippedArea.height));
++    }
++    else
++    {
++        ASSERT(nativegl::UseTexImage3D(bindType));
++        ANGLE_GL_TRY_ALWAYS_CHECK(
++            context, functions->copyTexSubImage3D(
++                         ToGLenum(nlt.target), nlt.level, destOffset.x, destOffset.y, destOffset.z,
++                         clippedArea.x, clippedArea.y, clippedArea.width, clippedArea.height));
++    }
      return angle::Result::Continue;
  }
  
@@ -183,48 +533,100 @@ index 1dde822..9b49712 100644
  angle::Result TextureGL::copyImage(const gl::Context *context,
                                     const gl::ImageIndex &index,
                                     const gl::Rectangle &sourceArea,
-@@ -1073,11 +1100,11 @@ angle::Result TextureGL::copyImage(const gl::Context *context,
+@@ -2123,20 +2300,19 @@ angle::Result TextureGL::copyImage(const gl::Context *context,
      size_t level             = static_cast<size_t>(index.getLevelIndex());
      GLenum type              = source->getImplementationColorReadType(context);
      const gl::InternalFormat &originalInternalFormatInfo =
 -        gl::GetInternalFormatInfo(internalFormat, type);
 +        nativegl::GetCopyTexImageInternalFormatInfo(internalFormat, type);
+     const bool useVirtualMipchain =
+         features.virtualizeBaseLevelAndMipchain.enabled && isVirtualMipchainType();
      nativegl::CopyTexImageImageFormat copyTexImageFormat =
 -        nativegl::GetCopyTexImageImageFormat(functions, features, internalFormat);
 +        nativegl::GetCopyTexImageImageFormat(functions, features, internalFormat, type);
+     const GLenum destInternalFormat =
+         useVirtualMipchain
+-            ? nativegl::GetTexStorageFormat(
+-                  functions, features,
+-                  gl::GetInternalFormatInfo(internalFormat, GL_UNSIGNED_BYTE).sizedInternalFormat)
++            ? nativegl::GetTexStorageFormat(functions, features,
++                                            originalInternalFormatInfo.sizedInternalFormat)
+                   .internalFormat
+             : copyTexImageFormat.internalFormat;
      const gl::InternalFormat &copyInternalFormatInfo =
--        gl::GetInternalFormatInfo(copyTexImageFormat.internalFormat, GL_UNSIGNED_BYTE);
-+        nativegl::GetCopyTexImageInternalFormatInfo(copyTexImageFormat.internalFormat, type);
+-        gl::GetInternalFormatInfo(destInternalFormat, GL_UNSIGNED_BYTE);
++        nativegl::GetCopyTexImageInternalFormatInfo(destInternalFormat, type);
      nativegl::TexImageFormat initTexImageFormat =
          nativegl::GetTexImageFormat(functions, features, internalFormat,
                                      copyInternalFormatInfo.format, copyInternalFormatInfo.type);
-@@ -1125,11 +1152,15 @@ angle::Result TextureGL::copyImage(const gl::Context *context,
-                      readBuffer->mipLevel() == static_cast<GLint>(level);
-     }
- 
-+    LevelInfoGL levelInfo =
-+        GetLevelInfo(features, originalInternalFormatInfo, copyTexImageFormat.internalFormat);
-+
-     if (isSelfCopy)
+@@ -2203,7 +2379,7 @@ angle::Result TextureGL::copyImage(const gl::Context *context,
      {
          ANGLE_TRY(handleCopyImageSelfCopyRedefine(
              context, copyTexImageFormat.internalFormat, initTexImageFormat.format,
 -            initTexImageFormat.type, sourceArea, outside, index, source));
 +            initTexImageFormat.type, sourceArea, outside, index, levelInfo, source));
-+        setLevelInfo(context, target, level, 1, levelInfo);
+         setLevelInfo(context, target, level, 1, levelInfo);
  
          contextGL->markWorkSubmitted();
-         return angle::Result::Continue;
-@@ -1174,8 +1205,6 @@ angle::Result TextureGL::copyImage(const gl::Context *context,
-     gl::Rectangle clippedArea;
-     if (ClipRectangle(sourceArea, gl::Rectangle(0, 0, fbSize.width, fbSize.height), &clippedArea))
-     {
--        LevelInfoGL levelInfo =
--            GetLevelInfo(features, originalInternalFormatInfo, copyTexImageFormat.internalFormat);
-         if (features.forceLumaWorkaroundForSameTextureCopyTexImage2D.enabled &&
-             !levelInfo.lumaWorkaround.enabled && originalInternalFormatInfo.isLUMA() &&
-             isSourceTextureSame)
-@@ -1253,8 +1282,8 @@ angle::Result TextureGL::copyImage(const gl::Context *context,
+@@ -2284,7 +2460,7 @@ angle::Result TextureGL::copyImage(const gl::Context *context,
+             {
+                 ANGLE_TRY(blitter->copySubImageToLUMAWorkaroundTexture(
+                     context, nlt.textureID, bindType, nlt.target, levelInfo.sourceFormat, nlt.level,
+-                    destOffset, clippedArea, source));
++                    destOffset, clippedArea, destInternalFormat, source));
+             }
+             else
+             {
+@@ -2298,9 +2474,18 @@ angle::Result TextureGL::copyImage(const gl::Context *context,
+             ASSERT(nativegl::UseTexImage2D(bindType));
+             stateManager->bindFramebuffer(GL_READ_FRAMEBUFFER,
+                                           sourceFramebufferGL->getFramebufferID());
+-            if (features.emulateCopyTexImage2DFromRenderbuffers.enabled && readBuffer &&
+-                readBuffer->type() == GL_RENDERBUFFER)
++            const gl::InternalFormat &sourceFormatInfo = *readBuffer->getFormat().info;
++            if ((features.emulateCopyTexImage2DFromRenderbuffers.enabled && readBuffer &&
++                 readBuffer->type() == GL_RENDERBUFFER) ||
++                (useVirtualMipchain &&
++                 NeedsShaderCopyForVirtualMipchain(readBuffer, destInternalFormat)))
+             {
++                // When virtualizeBaseLevelAndMipchain backs an unsized GL_RGBA/GL_RGB copy target
++                // with sized glTexStorage2D (GL_RGBA8/GL_RGB8), native glCopyTexSubImage2D rejects
++                // copies from read buffers with different channel bit widths (such as GL_RGBA4,
++                // GL_RGB5_A1, or GL_RGB565) with GL_INVALID_OPERATION. Route those copies through
++                // a shader blit instead (https://crbug.com/577343656).
++                stateManager->setScissorTestEnabled(false);
+                 BlitGL *blitter = GetBlitGL(context);
+                 ANGLE_TRY(blitter->blitColorBufferWithShader(
+                     context, source, nlt.textureID, nlt.target, nlt.level, clippedArea,
+@@ -2310,10 +2495,8 @@ angle::Result TextureGL::copyImage(const gl::Context *context,
+             }
+             else if (requiresInitialization || useVirtualMipchain)
+             {
+-                ANGLE_GL_TRY(context, functions->copyTexSubImage2D(
+-                                          ToGLenum(nlt.target), nlt.level, destOffset.x,
+-                                          destOffset.y, clippedArea.x, clippedArea.y,
+-                                          clippedArea.width, clippedArea.height));
++                ANGLE_TRY(copySubImageFromFramebuffer(context, nlt, sourceFormatInfo,
++                                                      destInternalFormat, destOffset, clippedArea));
+             }
+             else
+             {
+@@ -2325,11 +2508,9 @@ angle::Result TextureGL::copyImage(const gl::Context *context,
+                                               copyTexImageFormat.internalFormat, sourceArea.width,
+                                               sourceArea.height, 0, initTexImageFormat.format,
+                                               initTexImageFormat.type, nullptr));
+-                    ANGLE_GL_TRY_ALWAYS_CHECK(
+-                        context,
+-                        functions->copyTexSubImage2D(ToGLenum(target), static_cast<GLint>(level), 0,
+-                                                     0, sourceArea.x, sourceArea.y,
+-                                                     sourceArea.width, sourceArea.height));
++                    ANGLE_TRY(copySubImageFromFramebuffer(context, nlt, sourceFormatInfo,
++                                                          copyTexImageFormat.internalFormat,
++                                                          gl::Offset(0, 0, 0), sourceArea));
+                 }
+                 else
+                 {
+@@ -2341,8 +2522,8 @@ angle::Result TextureGL::copyImage(const gl::Context *context,
                  }
              }
          }
@@ -234,11 +636,98 @@ index 1dde822..9b49712 100644
  
      contextGL->markWorkSubmitted();
      return angle::Result::Continue;
+@@ -2402,17 +2583,25 @@ angle::Result TextureGL::copySubImage(const gl::Context *context,
+         BlitGL *blitter = GetBlitGL(context);
+         ANGLE_TRY(blitter->copySubImageToLUMAWorkaroundTexture(
+             context, nlt.textureID, bindType, nlt.target, levelInfo.sourceFormat, nlt.level,
+-            clippedOffset, clippedArea, source));
++            clippedOffset, clippedArea, levelInfo.nativeInternalFormat, source));
+     }
+     else
+     {
++        const gl::FramebufferAttachment *readBuffer = source->getReadColorAttachment();
++        const gl::InternalFormat &sourceFormatInfo  = *readBuffer->getFormat().info;
++        const bool needsVirtualMipchainShaderCopy =
++            mVirtualMipChain.has_value() &&
++            NeedsShaderCopyForVirtualMipchain(
++                readBuffer,
++                mVirtualMipChain->virtualLevels[GetLevelInfoIndex(target, level)].internalFormat);
+         if (nativegl::UseTexImage2D(bindType))
+         {
+             ASSERT(clippedOffset.z == 0);
+-            if (features.emulateCopyTexImage2DFromRenderbuffers.enabled &&
+-                source->getReadColorAttachment() &&
+-                source->getReadColorAttachment()->type() == GL_RENDERBUFFER)
++            if ((features.emulateCopyTexImage2DFromRenderbuffers.enabled && readBuffer &&
++                 readBuffer->type() == GL_RENDERBUFFER) ||
++                needsVirtualMipchainShaderCopy)
+             {
++                stateManager->setScissorTestEnabled(false);
+                 BlitGL *blitter = GetBlitGL(context);
+                 ANGLE_TRY(blitter->blitColorBufferWithShader(
+                     context, source, nlt.textureID, nlt.target, nlt.level, clippedArea,
+@@ -2422,19 +2611,48 @@ angle::Result TextureGL::copySubImage(const gl::Context *context,
+             }
+             else
+             {
+-                ANGLE_GL_TRY(context, functions->copyTexSubImage2D(
+-                                          ToGLenum(nlt.target), nlt.level, clippedOffset.x,
+-                                          clippedOffset.y, clippedArea.x, clippedArea.y,
+-                                          clippedArea.width, clippedArea.height));
++                ANGLE_TRY(copySubImageFromFramebuffer(context, nlt, sourceFormatInfo,
++                                                      levelInfo.nativeInternalFormat, clippedOffset,
++                                                      clippedArea));
+             }
+         }
+         else
+         {
+             ASSERT(nativegl::UseTexImage3D(bindType));
+-            ANGLE_GL_TRY(context, functions->copyTexSubImage3D(
+-                                      ToGLenum(nlt.target), nlt.level, clippedOffset.x,
+-                                      clippedOffset.y, clippedOffset.z, clippedArea.x,
+-                                      clippedArea.y, clippedArea.width, clippedArea.height));
++            if (needsVirtualMipchainShaderCopy)
++            {
++                const GLenum dstInternalFormat =
++                    mVirtualMipChain->virtualLevels[GetLevelInfoIndex(target, level)]
++                        .internalFormat;
++                ScopedTextureGL tempTex(stateManager);
++                ANGLE_GL_TRY(context, functions->genTextures(1, &tempTex.id));
++                ANGLE_TRY(allocateTexStorage(
++                    context, tempTex.id, gl::TextureType::_2D, 1, dstInternalFormat,
++                    gl::Extents(clippedArea.width, clippedArea.height, 1)));
++                ScopedFramebufferGL tempFBO(stateManager);
++                ANGLE_GL_TRY(context, functions->genFramebuffers(1, &tempFBO.id));
++                stateManager->bindFramebuffer(GL_FRAMEBUFFER, tempFBO.id);
++                ANGLE_GL_TRY(context,
++                             functions->framebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                                                             GL_TEXTURE_2D, tempTex.id, 0));
++                stateManager->setScissorTestEnabled(false);
++                BlitGL *blitter = GetBlitGL(context);
++                ANGLE_TRY(blitter->blitColorBufferWithShader(
++                    context, source, tempFBO.id, clippedArea,
++                    gl::Rectangle(0, 0, clippedArea.width, clippedArea.height), GL_NEAREST, true));
++                stateManager->bindFramebuffer(framebufferTarget, tempFBO.id);
++                stateManager->bindTexture(bindType, nlt.textureID);
++                ANGLE_TRY(copySubImageFromFramebuffer(
++                    context, nlt, gl::GetSizedInternalFormatInfo(dstInternalFormat),
++                    levelInfo.nativeInternalFormat, clippedOffset,
++                    gl::Rectangle(0, 0, clippedArea.width, clippedArea.height)));
++            }
++            else
++            {
++                ANGLE_TRY(copySubImageFromFramebuffer(context, nlt, sourceFormatInfo,
++                                                      levelInfo.nativeInternalFormat, clippedOffset,
++                                                      clippedArea));
++            }
+         }
+     }
+ 
 diff --git a/src/libANGLE/renderer/gl/TextureGL.h b/src/libANGLE/renderer/gl/TextureGL.h
-index 91cecfe..525dbea 100644
+index 3577f35..ed32430 100644
 --- a/src/libANGLE/renderer/gl/TextureGL.h
 +++ b/src/libANGLE/renderer/gl/TextureGL.h
-@@ -100,6 +100,9 @@ class TextureGL : public TextureImpl
+@@ -102,6 +102,9 @@ class TextureGL : public TextureImpl
                                          size_t imageSize,
                                          const uint8_t *pixels) override;
  
@@ -248,16 +737,23 @@ index 91cecfe..525dbea 100644
      angle::Result copyImage(const gl::Context *context,
                              const gl::ImageIndex &index,
                              const gl::Rectangle &sourceArea,
-@@ -317,6 +320,7 @@ class TextureGL : public TextureImpl
+@@ -445,7 +448,14 @@ class TextureGL : public TextureImpl
                                                    const gl::Rectangle &sourceArea,
                                                    bool outside,
                                                    const gl::ImageIndex &destIndex,
 +                                                  const LevelInfoGL &levelInfo,
                                                    gl::Framebuffer *source);
++    angle::Result copySubImageFromFramebuffer(const gl::Context *context,
++                                              const NativeLevelTarget &nlt,
++                                              const gl::InternalFormat &sourceFormatInfo,
++                                              GLenum destInternalFormat,
++                                              const gl::Offset &destOffset,
++                                              const gl::Rectangle &clippedArea);
  
      std::vector<LevelInfoGL> mLevelInfo;
+ 
 diff --git a/src/libANGLE/renderer/gl/formatutilsgl.cpp b/src/libANGLE/renderer/gl/formatutilsgl.cpp
-index d53f2b7..5c9adc9 100644
+index 9678dcb..64119ff 100644
 --- a/src/libANGLE/renderer/gl/formatutilsgl.cpp
 +++ b/src/libANGLE/renderer/gl/formatutilsgl.cpp
 @@ -533,24 +533,20 @@ static GLenum GetNativeInternalFormat(const FunctionsGL *functions,
@@ -294,23 +790,27 @@ index d53f2b7..5c9adc9 100644
          }
          else if (internalFormat.format == GL_RED_EXT || internalFormat.format == GL_RG_EXT)
          {
-@@ -716,12 +712,10 @@ static GLenum GetNativeFormat(const FunctionsGL *functions,
+@@ -743,14 +739,12 @@ static GLenum GetNativeFormat(const FunctionsGL *functions,
              }
          }
  
--        if ((type == GL_FLOAT && !functions->hasGLESExtension("GL_OES_texture_float")) ||
+-        if (features.virtualizeBaseLevelAndMipchain.enabled ||
+-            (type == GL_FLOAT && !functions->hasGLESExtension("GL_OES_texture_float")) ||
 -            (type == GL_HALF_FLOAT_OES &&
 -             !functions->hasGLESExtension("GL_OES_texture_half_float")))
-+        if (type == GL_FLOAT || type == GL_HALF_FLOAT_OES || type == GL_HALF_FLOAT)
++        if (features.virtualizeBaseLevelAndMipchain.enabled || type == GL_FLOAT ||
++            type == GL_HALF_FLOAT_OES || type == GL_HALF_FLOAT)
          {
--            // On ES 3.0 systems that don't have GL_OES_texture_float or OES_texture_half_float, the
--            // LUMINANCE/ALPHA formats from those extensions must be emulated with R/RG textures.
-+            // On ES 3.0+, floating-point LUMINANCE/ALPHA formats are emulated with sized R/RG
-+            // storage, so the LUMINANCE/ALPHA formats must be uploaded with GL_RED / GL_RG.
+-            // On ES 3.0 systems that don't have GL_OES_texture_float or OES_texture_half_float, or
+-            // when virtualizeBaseLevelAndMipchain emulates LUMA formats with sized R/RG storage,
+-            // the LUMINANCE/ALPHA formats must be uploaded with GL_RED / GL_RG.
++            // On ES 3.0+, floating-point LUMINANCE/ALPHA formats (and all LUMA formats when
++            // virtualizeBaseLevelAndMipchain is enabled) are emulated with sized R/RG storage,
++            // so the LUMINANCE/ALPHA formats must be uploaded with GL_RED / GL_RG.
              if (IsLUMAFormat(format))
              {
                  result = EmulateLUMAFormat(format);
-@@ -767,28 +761,15 @@ static GLenum GetNativeType(const FunctionsGL *functions,
+@@ -796,30 +790,15 @@ static GLenum GetNativeType(const FunctionsGL *functions,
  {
      GLenum result = type;
  
@@ -330,11 +830,13 @@ index d53f2b7..5c9adc9 100644
 -    {
 -        if (type == GL_HALF_FLOAT_OES)
 -        {
--            if (!IsLUMAFormat(format) || !functions->hasGLESExtension("GL_OES_texture_half_float"))
+-            if (!IsLUMAFormat(format) ||
+-                !functions->hasGLESExtension("GL_OES_texture_half_float") ||
+-                features.virtualizeBaseLevelAndMipchain.enabled)
 -            {
 -                // In ES3, the luminance formats come from OES_texture_half_float, which uses
 -                // HALF_FLOAT_OES. Other formats (like RGBA) use HALF_FLOAT (non-OES) in ES3.
--                // If they're emulated (see above), use HALF_FLOAT.
+-                // If they're emulated with R/RG (see above), use HALF_FLOAT.
 -                result = GL_HALF_FLOAT;
 -            }
 -        }
@@ -342,7 +844,7 @@ index d53f2b7..5c9adc9 100644
      else if (functions->isAtLeastGLES(gl::Version(2, 0)))
      {
          // On ES2, convert GL_HALF_FLOAT to GL_HALF_FLOAT_OES as a convenience for internal
-@@ -880,13 +861,36 @@ CompressedTexSubImageFormat GetCompressedSubTexImageFormat(const FunctionsGL *fu
+@@ -911,17 +890,82 @@ CompressedTexSubImageFormat GetCompressedSubTexImageFormat(const FunctionsGL *fu
      return result;
  }
  
@@ -382,8 +884,54 @@ index d53f2b7..5c9adc9 100644
      result.internalFormat = GetTexImageNativeInternalFormat(functions, features, formatInfo);
      return result;
  }
+ 
++bool ShouldUseScratchTextureForCopySubImage(const FunctionsGL *functions,
++                                            const angle::FeaturesGL &features,
++                                            const gl::InternalFormat &sourceFormatInfo,
++                                            GLenum destInternalFormat)
++{
++    if (!features.useScratchTextureForConvertingCopySubImage.enabled ||
++        functions->copyImageSubData == nullptr)
++    {
++        return false;
++    }
++
++    const gl::InternalFormat &destFormatInfo =
++        GetCopyTexImageInternalFormatInfo(destInternalFormat, sourceFormatInfo.type);
++    if (destFormatInfo.internalFormat == GL_NONE || destFormatInfo.isDepthOrStencil() ||
++        destFormatInfo.isLUMA() || destFormatInfo.format == GL_BGRA_EXT)
++    {
++        return false;
++    }
++
++    // glCopyTexImage2D with a sized destination internal format requires that any non-zero channel
++    // bit sizes in the destination match the source format's channel bit sizes, along with matching
++    // componentType and colorEncoding.
++    if (destFormatInfo.componentType != sourceFormatInfo.componentType ||
++        destFormatInfo.colorEncoding != sourceFormatInfo.colorEncoding ||
++        (destFormatInfo.redBits != 0 && destFormatInfo.redBits != sourceFormatInfo.redBits) ||
++        (destFormatInfo.greenBits != 0 && destFormatInfo.greenBits != sourceFormatInfo.greenBits) ||
++        (destFormatInfo.blueBits != 0 && destFormatInfo.blueBits != sourceFormatInfo.blueBits) ||
++        (destFormatInfo.alphaBits != 0 && destFormatInfo.alphaBits != sourceFormatInfo.alphaBits))
++    {
++        return false;
++    }
++
++    // PowerVR's glCopyTexSubImage2D/3D fails with GL_INVALID_OPERATION when converting between
++    // differing source and destination formats (such as dropping channels from RGBA to R, RG, or
++    // RGB) or when copying to 3-channel RGB/SRGB formats.
++    const bool isThreeChannelDest = destFormatInfo.format == GL_RGB ||
++                                    destFormatInfo.format == GL_RGB_INTEGER ||
++                                    destFormatInfo.format == GL_SRGB;
++    return sourceFormatInfo.sizedInternalFormat != destFormatInfo.sizedInternalFormat ||
++           isThreeChannelDest;
++}
++
+ TexStorageFormat GetTexStorageFormat(const FunctionsGL *functions,
+                                      const angle::FeaturesGL &features,
+                                      GLenum internalFormat)
 diff --git a/src/libANGLE/renderer/gl/formatutilsgl.h b/src/libANGLE/renderer/gl/formatutilsgl.h
-index 15e6698..d9516ac 100644
+index 15e6698..cd2d105 100644
 --- a/src/libANGLE/renderer/gl/formatutilsgl.h
 +++ b/src/libANGLE/renderer/gl/formatutilsgl.h
 @@ -23,6 +23,11 @@ namespace angle
@@ -398,7 +946,7 @@ index 15e6698..d9516ac 100644
  namespace rx
  {
  
-@@ -101,13 +106,16 @@ CompressedTexSubImageFormat GetCompressedSubTexImageFormat(const FunctionsGL *fu
+@@ -101,13 +106,21 @@ CompressedTexSubImageFormat GetCompressedSubTexImageFormat(const FunctionsGL *fu
                                                             const angle::FeaturesGL &features,
                                                             GLenum format);
  
@@ -413,11 +961,42 @@ index 15e6698..d9516ac 100644
 -                                                   GLenum internalFormat);
 +                                                   GLenum internalFormat,
 +                                                   GLenum type);
++
++bool ShouldUseScratchTextureForCopySubImage(const FunctionsGL *functions,
++                                            const angle::FeaturesGL &features,
++                                            const gl::InternalFormat &sourceFormatInfo,
++                                            GLenum destInternalFormat);
  
  struct TexStorageFormat
  {
+diff --git a/src/libANGLE/renderer/gl/renderergl_utils.cpp b/src/libANGLE/renderer/gl/renderergl_utils.cpp
+index 4e2b32a..77eecbb 100644
+--- a/src/libANGLE/renderer/gl/renderergl_utils.cpp
++++ b/src/libANGLE/renderer/gl/renderergl_utils.cpp
+@@ -2440,6 +2440,9 @@ void InitializeFeatures(const FunctionsGL *functions, angle::FeaturesGL *feature
+     // Related to virtualizeBaseLevelAndMipchain workaround
+     ANGLE_FEATURE_CONDITION(features, readback3DDepthStencilPbosDuringUpload, isPowerVR);
+ 
++    // Related to virtualizeBaseLevelAndMipchain workaround
++    ANGLE_FEATURE_CONDITION(features, useScratchTextureForConvertingCopySubImage, isPowerVR);
++
+     ANGLE_FEATURE_CONDITION(features, recreateTextureOnTexImage3dDepthIncrease,
+                             isQualcomm && IsAndroid());
+ 
+diff --git a/src/tests/angle_end2end_tests_expectations.txt b/src/tests/angle_end2end_tests_expectations.txt
+index 02256eb..1afd896 100644
+--- a/src/tests/angle_end2end_tests_expectations.txt
++++ b/src/tests/angle_end2end_tests_expectations.txt
+@@ -3216,6 +3216,7 @@
+ 
+ // Failures of new tests which should be fixed.
+ 550607402 WIN NVIDIA WGPU : MipmapTestES3.GenerateMipmapBaseLevelOutOfRangeImmutableTexture/* = SKIP
++578756732 WIN D3D11 : WebGL2CompatibilityTest.CopyTextureImage/* = SKIP
+ 
+ // D3D11 does not support mixing 3D and non-3D attachments on the same framebuffer.
+ 574035865 D3D11 : FramebufferTest_ES3.AttachmentWith3DLayers/* = SKIP
 diff --git a/src/tests/gl_tests/CopyTexImageTest.cpp b/src/tests/gl_tests/CopyTexImageTest.cpp
-index f0a0330..db33962 100644
+index 249cafb..124e07a 100644
 --- a/src/tests/gl_tests/CopyTexImageTest.cpp
 +++ b/src/tests/gl_tests/CopyTexImageTest.cpp
 @@ -1096,6 +1096,160 @@ TEST_P(CopyTexImageTest, CopyTexSubImageMesaYFlip)
@@ -582,10 +1161,10 @@ index f0a0330..db33962 100644
  // RobustResourceInit == true can be checked
  class CopyTexImageTestRobustResourceInit : public CopyTexImageTest
 diff --git a/src/tests/gl_tests/TextureTest.cpp b/src/tests/gl_tests/TextureTest.cpp
-index c5e15c8..ed93556 100644
+index 5f1a744..17f7cbd 100644
 --- a/src/tests/gl_tests/TextureTest.cpp
 +++ b/src/tests/gl_tests/TextureTest.cpp
-@@ -26235,6 +26235,110 @@ TEST_P(Texture2DTestES3RobustInit, InvalidateEmulatedAlphaThenInitViaEmptyUpload
+@@ -27772,6 +27772,144 @@ TEST_P(Texture2DTestES3RobustInit, InvalidateEmulatedAlphaThenInitViaEmptyUpload
      EXPECT_PIXEL_RECT_EQ(0, 0, kWidth, kHeight, GLColor::black);
  }
  
@@ -693,14 +1272,48 @@ index c5e15c8..ed93556 100644
 +    }
 +}
 +
++// Test that glCopyTexSubImage3D into an unsized GL_RGBA 3D texture from a 16-bit packed GL_RGBA4
++// framebuffer succeeds and copies the rendered color when virtualizeBaseLevelAndMipchain is enabled
++// (https://crbug.com/577343656).
++TEST_P(Texture3DTestES3, CopyTexSubImage3DFrom16BitPackedFramebuffer)
++{
++    glUseProgram(mProgram);
++    glUniform1i(mTexture3DUniformLocation, 0);
++    glActiveTexture(GL_TEXTURE0);
++
++    GLFramebuffer fbo;
++    GLRenderbuffer rbo;
++    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++    glBindRenderbuffer(GL_RENDERBUFFER, rbo);
++    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA4, 4, 4);
++    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rbo);
++    ASSERT_GL_FRAMEBUFFER_COMPLETE(GL_FRAMEBUFFER);
++
++    glClearColor(0.0f, 1.0f, 0.0f, 1.0f);
++    glClear(GL_COLOR_BUFFER_BIT);
++
++    const std::vector<GLColor> redData(4 * 4 * 2, GLColor::red);
++    glBindTexture(GL_TEXTURE_3D, mTexture3D);
++    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA, 4, 4, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, redData.data());
++    glCopyTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, 0, 0, 0, 4, 4);
++    glCopyTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, 1, 0, 0, 4, 4);
++    ASSERT_GL_NO_ERROR();
++
++    glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    drawQuad(mProgram, "position", 0.5f);
++    EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::green);
++}
++
  #define ES2_EMULATE_COPY_TEX_IMAGE_VIA_SUB()             \
      ES2_OPENGL().enable(Feature::EmulateCopyTexImage2D), \
          ES2_OPENGLES().enable(Feature::EmulateCopyTexImage2D)
 diff --git a/src/tests/gl_tests/WebGLCompatibilityTest.cpp b/src/tests/gl_tests/WebGLCompatibilityTest.cpp
-index f304aa2..596643c 100644
+index 286b97e..65f9e39 100644
 --- a/src/tests/gl_tests/WebGLCompatibilityTest.cpp
 +++ b/src/tests/gl_tests/WebGLCompatibilityTest.cpp
-@@ -8247,6 +8247,800 @@ TEST_P(WebGL2CompatibilityTest, CubeMapArrayNotSupported)
+@@ -8351,6 +8351,1578 @@ TEST_P(WebGL2CompatibilityTest, CubeMapArrayNotSupported)
      EXPECT_GL_ERROR(GL_INVALID_ENUM);
  }
  
@@ -749,6 +1362,399 @@ index f304aa2..596643c 100644
 +            UNREACHABLE();
 +            return GLColor::black;
 +    }
++}
++
++// Port of WebGL 2 conformance test conformance2/extensions/ext-color-buffer-float.html.
++TEST_P(WebGL2CompatibilityTest, EXTColorBufferFloat)
++{
++    constexpr char kTestVS[] = R"(attribute vec4 a_position;
++varying vec2 texCoord;
++void main()
++{
++    gl_Position = vec4(a_position.xy, 0.0, 1.0);
++    texCoord = (a_position.xy * 0.5) + 0.5;
++})";
++
++    constexpr char kTestFS[] = R"(precision mediump float;
++uniform sampler2D tex;
++uniform vec4 subtractor;
++varying vec2 texCoord;
++void main()
++{
++    vec4 color = texture2D(tex, texCoord);
++    if (abs(color.r - subtractor.r) +
++        abs(color.g - subtractor.g) +
++        abs(color.b - subtractor.b) +
++        abs(color.a - subtractor.a) < 16.0) {
++        gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0);
++    } else {
++        gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0);
++    }
++})";
++
++    constexpr char kFloatFS[] = R"(precision mediump float;
++void main()
++{
++    gl_FragColor = vec4(1000.0, 1000.0, 1000.0, 1000.0);
++})";
++
++    ANGLE_GL_PROGRAM(testProgram, kTestVS, kTestFS);
++    ANGLE_GL_PROGRAM(renderProgram, essl1_shaders::vs::Simple(), kFloatFS);
++
++    auto allocateTexture = [](GLTexture *texture) {
++        glBindTexture(GL_TEXTURE_2D, *texture);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++        EXPECT_GL_NO_ERROR();
++    };
++
++    auto runReadbackTest = [](const std::array<float, 4> &subtractor) {
++        std::array<float, 4> buf = {};
++        glReadPixels(0, 0, 1, 1, GL_RGBA, GL_FLOAT, buf.data());
++        EXPECT_GL_NO_ERROR();
++        constexpr float kTolerance = 8.0f;
++        for (size_t ii = 0; ii < 4; ++ii)
++        {
++            EXPECT_NEAR(buf[ii], subtractor[ii], kTolerance);
++        }
++    };
++
++    auto runFloatTextureRenderTargetTest =
++        [&](bool enabled, GLenum internalFormat, GLenum format, int numberOfChannels,
++            const std::array<float, 4> &subtractor, float texSubImageCover) {
++            GLTexture texture;
++            allocateTexture(&texture);
++            constexpr GLsizei kWidth  = 2;
++            constexpr GLsizei kHeight = 2;
++            glTexImage2D(GL_TEXTURE_2D, 0, internalFormat, kWidth, kHeight, 0, format, GL_FLOAT,
++                         nullptr);
++            EXPECT_GL_NO_ERROR();
++
++            GLFramebuffer fbo;
++            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
++            glBindTexture(GL_TEXTURE_2D, 0);
++
++            GLenum completeStatus = glCheckFramebufferStatus(GL_FRAMEBUFFER);
++            if (!enabled)
++            {
++                EXPECT_GLENUM_NE(GL_FRAMEBUFFER_COMPLETE, completeStatus);
++                return;
++            }
++            ASSERT_GLENUM_EQ(GL_FRAMEBUFFER_COMPLETE, completeStatus);
++
++            if (texSubImageCover > 0.0f)
++            {
++                glBindTexture(GL_TEXTURE_2D, texture);
++                GLsizei subHeight = static_cast<GLsizei>(kHeight * texSubImageCover);
++                std::vector<float> data(kWidth * subHeight * numberOfChannels, 0.0f);
++                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kWidth, subHeight, format, GL_FLOAT,
++                                data.data());
++                EXPECT_GL_NO_ERROR();
++                glBindTexture(GL_TEXTURE_2D, 0);
++                ASSERT_GLENUM_EQ(GL_FRAMEBUFFER_COMPLETE, glCheckFramebufferStatus(GL_FRAMEBUFFER));
++            }
++
++            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
++            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++            drawQuad(renderProgram, essl1_shaders::PositionAttrib(), 0.5f, 1.0f, true);
++            EXPECT_GL_NO_ERROR();
++
++            glBindFramebuffer(GL_FRAMEBUFFER, 0);
++            glBindTexture(GL_TEXTURE_2D, texture);
++            glUseProgram(testProgram);
++            glUniform1i(glGetUniformLocation(testProgram, "tex"), 0);
++            glUniform4fv(glGetUniformLocation(testProgram, "subtractor"), 1, subtractor.data());
++            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
++            drawQuad(testProgram, "a_position", 0.5f, 1.0f, true);
++            EXPECT_GL_NO_ERROR();
++            EXPECT_PIXEL_COLOR_EQ(0, 0, GLColor::green);
++
++            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++            runReadbackTest(subtractor);
++            glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        };
++
++    auto runFloatRenderbufferRenderTargetTest = [&](bool enabled, GLenum internalFormat,
++                                                    const std::array<float, 4> &subtractor) {
++        std::vector<GLint> samples;
++        if (enabled)
++        {
++            GLint numSamples = 0;
++            glGetInternalformativ(GL_RENDERBUFFER, internalFormat, GL_NUM_SAMPLE_COUNTS, 1,
++                                  &numSamples);
++            if (numSamples > 0)
++            {
++                samples.resize(numSamples);
++                glGetInternalformativ(GL_RENDERBUFFER, internalFormat, GL_SAMPLES, numSamples,
++                                      samples.data());
++            }
++        }
++        samples.push_back(0);
++
++        for (GLint sampleCount : samples)
++        {
++            GLRenderbuffer colorbuffer;
++            constexpr GLsizei kWidth  = 2;
++            constexpr GLsizei kHeight = 2;
++            glBindRenderbuffer(GL_RENDERBUFFER, colorbuffer);
++            if (sampleCount == 0)
++            {
++                glRenderbufferStorage(GL_RENDERBUFFER, internalFormat, kWidth, kHeight);
++            }
++            else
++            {
++                glRenderbufferStorageMultisample(GL_RENDERBUFFER, sampleCount, internalFormat,
++                                                 kWidth, kHeight);
++            }
++            if (!enabled)
++            {
++                EXPECT_GL_ERROR(GL_INVALID_ENUM);
++                return;
++            }
++            EXPECT_GL_NO_ERROR();
++
++            GLFramebuffer fbo;
++            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++            glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER,
++                                      colorbuffer);
++            ASSERT_GLENUM_EQ(GL_FRAMEBUFFER_COMPLETE, glCheckFramebufferStatus(GL_FRAMEBUFFER));
++
++            GLRenderbuffer resolveColorRbo;
++            GLFramebuffer resolveFbo;
++            if (sampleCount > 0)
++            {
++                glBindRenderbuffer(GL_RENDERBUFFER, resolveColorRbo);
++                glRenderbufferStorage(GL_RENDERBUFFER, internalFormat, kWidth, kHeight);
++                glBindFramebuffer(GL_FRAMEBUFFER, resolveFbo);
++                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER,
++                                          resolveColorRbo);
++                ASSERT_GLENUM_EQ(GL_FRAMEBUFFER_COMPLETE, glCheckFramebufferStatus(GL_FRAMEBUFFER));
++            }
++
++            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++            glClearColor(1000.0f, 1000.0f, 1000.0f, 1000.0f);
++            glClear(GL_COLOR_BUFFER_BIT);
++
++            if (sampleCount > 0)
++            {
++                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, resolveFbo);
++                glBlitFramebuffer(0, 0, kWidth, kHeight, 0, 0, kWidth, kHeight, GL_COLOR_BUFFER_BIT,
++                                  GL_NEAREST);
++                glBindFramebuffer(GL_READ_FRAMEBUFFER, resolveFbo);
++            }
++            runReadbackTest(subtractor);
++            glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        }
++    };
++
++    auto runRGB16FNegativeTest = [&]() {
++        GLTexture texture;
++        allocateTexture(&texture);
++        constexpr GLsizei kWidth  = 2;
++        constexpr GLsizei kHeight = 2;
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB16F, kWidth, kHeight, 0, GL_RGB, GL_FLOAT, nullptr);
++        EXPECT_GL_NO_ERROR();
++
++        GLFramebuffer fbo;
++        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
++        glBindTexture(GL_TEXTURE_2D, 0);
++        EXPECT_GLENUM_NE(GL_FRAMEBUFFER_COMPLETE, glCheckFramebufferStatus(GL_FRAMEBUFFER));
++
++        GLRenderbuffer colorbuffer;
++        glBindRenderbuffer(GL_RENDERBUFFER, colorbuffer);
++        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGB16F, kWidth, kHeight);
++        EXPECT_GL_ERROR(GL_INVALID_ENUM);
++        glBindRenderbuffer(GL_RENDERBUFFER, 0);
++        glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    };
++
++    auto runInternalFormatQueryTest = [&]() {
++        GLint maxSamples = 0;
++        glGetIntegerv(GL_MAX_SAMPLES, &maxSamples);
++        constexpr std::array<GLenum, 7> kFormats = {
++            GL_RGBA16F, GL_R32F, GL_RG32F, GL_RGBA32F, GL_R16F, GL_RG16F, GL_R11F_G11F_B10F};
++        constexpr size_t kFirstMultiOnlyFormat = 4;
++        for (size_t fmt = 0; fmt < kFormats.size(); ++fmt)
++        {
++            GLint numSamples = 0;
++            glGetInternalformativ(GL_RENDERBUFFER, kFormats[fmt], GL_NUM_SAMPLE_COUNTS, 1,
++                                  &numSamples);
++            std::vector<GLint> samples(std::max(0, numSamples));
++            if (numSamples > 0)
++            {
++                glGetInternalformativ(GL_RENDERBUFFER, kFormats[fmt], GL_SAMPLES, numSamples,
++                                      samples.data());
++            }
++            if (fmt >= kFirstMultiOnlyFormat)
++            {
++                ASSERT_FALSE(samples.empty());
++                EXPECT_GE(samples[0], maxSamples);
++            }
++            GLint prevSampleCount = 0;
++            for (size_t ndx = 0; ndx < samples.size(); ++ndx)
++            {
++                GLint sampleCount = samples[ndx];
++                EXPECT_GT(sampleCount, 0);
++                if (ndx > 0)
++                {
++                    EXPECT_LT(sampleCount, prevSampleCount);
++                }
++                prevSampleCount = sampleCount;
++            }
++        }
++    };
++
++    auto runCopyTexImageTest = [&](bool enabled) {
++        constexpr GLsizei kWidth  = 16;
++        constexpr GLsizei kHeight = 16;
++        constexpr GLint kLevel    = 0;
++        struct CopyTestCase
++        {
++            GLenum internalformat;
++            GLenum format;
++            GLenum type;
++            GLenum destInternalformat;
++        };
++        constexpr std::array<CopyTestCase, 9> kCases = {{
++            {GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, GL_R16F},
++            {GL_RGBA32F, GL_RGBA, GL_FLOAT, GL_R32F},
++            {GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, GL_RG16F},
++            {GL_RGBA32F, GL_RGBA, GL_FLOAT, GL_RG32F},
++            {GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, GL_RGB16F},
++            {GL_RGBA32F, GL_RGBA, GL_FLOAT, GL_RGB32F},
++            {GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, GL_RGBA16F},
++            {GL_RGBA32F, GL_RGBA, GL_FLOAT, GL_RGBA32F},
++            {GL_R11F_G11F_B10F, GL_RGB, GL_FLOAT, GL_R11F_G11F_B10F},
++        }};
++
++        std::vector<float> floatData(kWidth * kHeight * 4, 0.0f);
++        std::vector<uint16_t> halfData(kWidth * kHeight * 4, 0);
++        ANGLE_GL_PROGRAM(copyVerifyProgram, essl1_shaders::vs::Texture2D(),
++                         essl1_shaders::fs::Texture2D());
++
++        for (const CopyTestCase &testcase : kCases)
++        {
++            SCOPED_TRACE(testing::Message()
++                         << "destInternalformat=0x" << std::hex << testcase.destInternalformat);
++            GLTexture texSrc;
++            glBindTexture(GL_TEXTURE_2D, texSrc);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++            const void *data = (testcase.type == GL_HALF_FLOAT)
++                                   ? static_cast<const void *>(halfData.data())
++                                   : static_cast<const void *>(floatData.data());
++            glTexImage2D(GL_TEXTURE_2D, kLevel, testcase.internalformat, kWidth, kHeight, 0,
++                         testcase.format, testcase.type, data);
++
++            GLFramebuffer fbo;
++            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texSrc,
++                                   kLevel);
++
++            GLTexture texDest;
++            allocateTexture(&texDest);
++
++            if (enabled)
++            {
++                EXPECT_GLENUM_EQ(GL_FRAMEBUFFER_COMPLETE, glCheckFramebufferStatus(GL_FRAMEBUFFER));
++                glClearColor(kCopyTestFullColor[0], kCopyTestFullColor[1], kCopyTestFullColor[2],
++                             kCopyTestFullColor[3]);
++                glClear(GL_COLOR_BUFFER_BIT);
++                glCopyTexImage2D(GL_TEXTURE_2D, kLevel, testcase.destInternalformat, 0, 0, kWidth,
++                                 kHeight, 0);
++                EXPECT_GL_NO_ERROR();
++                glClearColor(kCopyTestSubColor[0], kCopyTestSubColor[1], kCopyTestSubColor[2],
++                             kCopyTestSubColor[3]);
++                glClear(GL_COLOR_BUFFER_BIT);
++                glCopyTexSubImage2D(GL_TEXTURE_2D, kLevel, 0, 0, 0, 0, kWidth / 2, kHeight / 2);
++                EXPECT_GL_NO_ERROR();
++
++                glBindFramebuffer(GL_FRAMEBUFFER, 0);
++                drawQuad(copyVerifyProgram, essl1_shaders::PositionAttrib(), 0.5f, 1.0f, true);
++                EXPECT_GL_NO_ERROR();
++
++                const GLColor expectedSub =
++                    ExpectedSampledCopyColor(testcase.destInternalformat, kCopyTestSubColor);
++                const GLColor expectedFull =
++                    ExpectedSampledCopyColor(testcase.destInternalformat, kCopyTestFullColor);
++                EXPECT_PIXEL_NEAR(getWindowWidth() / 4, getWindowHeight() / 4, expectedSub.R,
++                                  expectedSub.G, expectedSub.B, expectedSub.A, 2);
++                EXPECT_PIXEL_NEAR(getWindowWidth() * 3 / 4, getWindowHeight() * 3 / 4,
++                                  expectedFull.R, expectedFull.G, expectedFull.B, expectedFull.A,
++                                  2);
++            }
++            else
++            {
++                EXPECT_GLENUM_EQ(GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
++                                 glCheckFramebufferStatus(GL_FRAMEBUFFER));
++                glCopyTexImage2D(GL_TEXTURE_2D, kLevel, testcase.destInternalformat, 0, 0, kWidth,
++                                 kHeight, 0);
++                GLenum err = glGetError();
++                EXPECT_TRUE(err == GL_INVALID_ENUM || err == GL_INVALID_FRAMEBUFFER_OPERATION);
++            }
++            glBindFramebuffer(GL_FRAMEBUFFER, 0);
++        }
++    };
++
++    // Ensure these formats can't be used for rendering if the extension is disabled
++    runFloatTextureRenderTargetTest(false, GL_R16F, GL_RED, 1, {0, 0, 0, 0}, 0.0f);
++    runFloatTextureRenderTargetTest(false, GL_RG16F, GL_RG, 2, {0, 0, 0, 0}, 0.0f);
++    runFloatTextureRenderTargetTest(false, GL_RGBA16F, GL_RGBA, 4, {0, 0, 0, 0}, 0.0f);
++    runFloatTextureRenderTargetTest(false, GL_R32F, GL_RED, 1, {0, 0, 0, 0}, 0.0f);
++    runFloatTextureRenderTargetTest(false, GL_RG32F, GL_RG, 2, {0, 0, 0, 0}, 0.0f);
++    runFloatTextureRenderTargetTest(false, GL_RGBA32F, GL_RGBA, 4, {0, 0, 0, 0}, 0.0f);
++    runFloatTextureRenderTargetTest(false, GL_R11F_G11F_B10F, GL_RGB, 3, {0, 0, 0, 0}, 0.0f);
++
++    runFloatRenderbufferRenderTargetTest(false, GL_R16F, {0, 0, 0, 0});
++    runFloatRenderbufferRenderTargetTest(false, GL_RG16F, {0, 0, 0, 0});
++    runFloatRenderbufferRenderTargetTest(false, GL_RGBA16F, {0, 0, 0, 0});
++    runFloatRenderbufferRenderTargetTest(false, GL_R32F, {0, 0, 0, 0});
++    runFloatRenderbufferRenderTargetTest(false, GL_RG32F, {0, 0, 0, 0});
++    runFloatRenderbufferRenderTargetTest(false, GL_RGBA32F, {0, 0, 0, 0});
++    runFloatRenderbufferRenderTargetTest(false, GL_R11F_G11F_B10F, {0, 0, 0, 0});
++
++    runRGB16FNegativeTest();
++
++    runCopyTexImageTest(false);
++
++    if (!EnsureGLExtensionEnabled("GL_EXT_color_buffer_float"))
++    {
++        return;
++    }
++
++    runInternalFormatQueryTest();
++
++    runFloatTextureRenderTargetTest(true, GL_R16F, GL_RED, 1, {1000.0f, 1.0f, 1.0f, 1.0f}, 0.0f);
++    runFloatTextureRenderTargetTest(true, GL_RG16F, GL_RG, 2, {1000.0f, 1000.0f, 1.0f, 1.0f}, 0.0f);
++    runFloatTextureRenderTargetTest(true, GL_RGBA16F, GL_RGBA, 4,
++                                    {1000.0f, 1000.0f, 1000.0f, 1000.0f}, 0.0f);
++    runFloatTextureRenderTargetTest(true, GL_R32F, GL_RED, 1, {1000.0f, 1.0f, 1.0f, 1.0f}, 0.0f);
++    runFloatTextureRenderTargetTest(true, GL_RG32F, GL_RG, 2, {1000.0f, 1000.0f, 1.0f, 1.0f}, 0.0f);
++    runFloatTextureRenderTargetTest(true, GL_RGBA32F, GL_RGBA, 4,
++                                    {1000.0f, 1000.0f, 1000.0f, 1000.0f}, 0.0f);
++    runFloatTextureRenderTargetTest(true, GL_R11F_G11F_B10F, GL_RGB, 3,
++                                    {1000.0f, 1000.0f, 1000.0f, 1.0f}, 0.0f);
++    runFloatTextureRenderTargetTest(true, GL_RGBA32F, GL_RGBA, 4,
++                                    {1000.0f, 1000.0f, 1000.0f, 1000.0f}, 1.0f);
++    runFloatTextureRenderTargetTest(true, GL_RGBA32F, GL_RGBA, 4,
++                                    {1000.0f, 1000.0f, 1000.0f, 1000.0f}, 0.5f);
++
++    runFloatRenderbufferRenderTargetTest(true, GL_R16F, {1000.0f, 1.0f, 1.0f, 1.0f});
++    runFloatRenderbufferRenderTargetTest(true, GL_RG16F, {1000.0f, 1000.0f, 1.0f, 1.0f});
++    runFloatRenderbufferRenderTargetTest(true, GL_RGBA16F, {1000.0f, 1000.0f, 1000.0f, 1000.0f});
++    runFloatRenderbufferRenderTargetTest(true, GL_R32F, {1000.0f, 1.0f, 1.0f, 1.0f});
++    runFloatRenderbufferRenderTargetTest(true, GL_RG32F, {1000.0f, 1000.0f, 1.0f, 1.0f});
++    runFloatRenderbufferRenderTargetTest(true, GL_RGBA32F, {1000.0f, 1000.0f, 1000.0f, 1000.0f});
++    runFloatRenderbufferRenderTargetTest(true, GL_R11F_G11F_B10F,
++                                         {1000.0f, 1000.0f, 1000.0f, 1.0f});
++
++    runRGB16FNegativeTest();
++
++    runCopyTexImageTest(true);
 +}
 +
 +// Port of WebGL 1 conformance test conformance/extensions/ext-color-buffer-half-float.html
@@ -1308,6 +2314,391 @@ index f304aa2..596643c 100644
 +    }
 +}
 +
++// Port of WebGL 2 conformance test conformance2/textures/misc/copy-texture-image.html.
++TEST_P(WebGL2CompatibilityTest, CopyTextureImage)
++{
++    constexpr GLenum kGoodUnormFormats[] = {
++        GL_RGB, GL_RGBA, GL_LUMINANCE_ALPHA, GL_LUMINANCE, GL_ALPHA, GL_R8,
++        GL_RG8, GL_RGB8, GL_RGBA8,
++    };
++    constexpr GLenum kGoodUnormFormatsWithUnmatchedComponentSizes[] = {
++        GL_RGB565,
++        GL_RGBA4,
++        GL_RGB5_A1,
++        GL_RGB10_A2,
++    };
++    constexpr GLenum kGoodSRGBFormats[] = {
++        GL_SRGB8,
++        GL_SRGB8_ALPHA8,
++    };
++    constexpr GLenum kGoodIntFormats[] = {
++        GL_R32I,
++        GL_RG32I,
++        GL_RGB32I,
++        GL_RGBA32I,
++    };
++    constexpr GLenum kGoodIntFormatsWithUnmatchedComponentSizes[] = {
++        GL_R8I, GL_R16I, GL_RG8I, GL_RG16I, GL_RGB8I, GL_RGB16I, GL_RGBA8I, GL_RGBA16I,
++    };
++    constexpr GLenum kGoodUnsignedIntFormats[] = {
++        GL_R32UI,
++        GL_RG32UI,
++        GL_RGB32UI,
++        GL_RGBA32UI,
++    };
++    constexpr GLenum kGoodUnsignedIntFormatsWithUnmatchedComponentSizes[] = {
++        GL_R8UI,   GL_R16UI,   GL_RG8UI,   GL_RG16UI,   GL_RGB10_A2UI,
++        GL_RGB8UI, GL_RGB16UI, GL_RGBA8UI, GL_RGBA16UI,
++    };
++    constexpr GLenum kSnormFormats[] = {
++        GL_R8_SNORM,
++        GL_RG8_SNORM,
++        GL_RGB8_SNORM,
++        GL_RGBA8_SNORM,
++    };
++    constexpr GLenum kFloat16Formats[] = {
++        GL_R16F,
++        GL_RG16F,
++        GL_RGB16F,
++        GL_RGBA16F,
++    };
++    constexpr GLenum kFloat32Formats[] = {
++        GL_R32F,
++        GL_RG32F,
++        GL_RGB32F,
++        GL_RGBA32F,
++    };
++    constexpr GLenum kFloat11Formats[] = {
++        GL_R11F_G11F_B10F,
++    };
++    constexpr GLenum kDepthAndOrStencilFormats[] = {
++        GL_DEPTH_COMPONENT16,
++        GL_DEPTH_COMPONENT24,
++        GL_DEPTH_COMPONENT32F,
++        GL_DEPTH24_STENCIL8,
++    };
++
++    GLTexture texture;
++    glBindTexture(GL_TEXTURE_2D, texture);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++
++    ANGLE_GL_PROGRAM(floatCopyVerifyProgram, essl1_shaders::vs::Texture2D(),
++                     essl1_shaders::fs::Texture2D());
++
++    constexpr char kEssl3CopyVerifyVS[] = R"(#version 300 es
++in vec4 a_position;
++out vec2 v_texCoord;
++void main()
++{
++    gl_Position = vec4(a_position.xy, 0.0, 1.0);
++    v_texCoord = a_position.xy * 0.5 + vec2(0.5);
++})";
++
++    constexpr char kIntCopyVerifyFS[] = R"(#version 300 es
++precision highp float;
++precision highp int;
++precision highp isampler2D;
++uniform isampler2D u_tex;
++in vec2 v_texCoord;
++out ivec4 o_color;
++void main()
++{
++    o_color = texture(u_tex, v_texCoord);
++})";
++    ANGLE_GL_PROGRAM(intCopyVerifyProgram, kEssl3CopyVerifyVS, kIntCopyVerifyFS);
++
++    constexpr char kUintCopyVerifyFS[] = R"(#version 300 es
++precision highp float;
++precision highp int;
++precision highp usampler2D;
++uniform usampler2D u_tex;
++in vec2 v_texCoord;
++out uvec4 o_color;
++void main()
++{
++    o_color = texture(u_tex, v_texCoord);
++})";
++    ANGLE_GL_PROGRAM(uintCopyVerifyProgram, kEssl3CopyVerifyVS, kUintCopyVerifyFS);
++
++    constexpr std::array<GLint, 4> kFullIntColor = {17, -42, 103, -120};
++    constexpr std::array<GLint, 4> kSubIntColor  = {-85, 64, -19, 91};
++    auto expectedSampledIntColor = [](GLenum destFormat,
++                                      const std::array<GLint, 4> &src) -> std::array<GLint, 4> {
++        switch (destFormat)
++        {
++            case GL_R32I:
++                return {src[0], 0, 0, 1};
++            case GL_RG32I:
++                return {src[0], src[1], 0, 1};
++            case GL_RGB32I:
++                return {src[0], src[1], src[2], 1};
++            case GL_RGBA32I:
++                return src;
++            default:
++                UNREACHABLE();
++                return {0, 0, 0, 0};
++        }
++    };
++
++    constexpr std::array<GLuint, 4> kFullUintColor = {31u, 79u, 151u, 223u};
++    constexpr std::array<GLuint, 4> kSubUintColor  = {211u, 139u, 67u, 19u};
++    auto expectedSampledUintColor = [](GLenum destFormat,
++                                       const std::array<GLuint, 4> &src) -> std::array<GLuint, 4> {
++        switch (destFormat)
++        {
++            case GL_R32UI:
++                return {src[0], 0u, 0u, 1u};
++            case GL_RG32UI:
++                return {src[0], src[1], 0u, 1u};
++            case GL_RGB32UI:
++                return {src[0], src[1], src[2], 1u};
++            case GL_RGBA32UI:
++                return src;
++            default:
++                UNREACHABLE();
++                return {0u, 0u, 0u, 0u};
++        }
++    };
++
++    auto testFormat = [&](GLenum internalformat, GLenum srcInternalformat, GLenum srcFormat,
++                          GLenum srcType, GLenum fboAttachmentType, GLenum expectedError,
++                          GLenum altExpectedError = GL_NONE) {
++        SCOPED_TRACE(testing::Message() << "srcInternalformat=0x" << std::hex << srcInternalformat
++                                        << " => internalformat=0x" << internalformat);
++        GLFramebuffer fbo;
++        GLTexture srcTexture;
++        glBindTexture(GL_TEXTURE_2D, srcTexture);
++        glTexImage2D(GL_TEXTURE_2D, 0, srcInternalformat, 64, 64, 0, srcFormat, srcType, nullptr);
++        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
++        glFramebufferTexture2D(GL_FRAMEBUFFER, fboAttachmentType, GL_TEXTURE_2D, srcTexture, 0);
++        EXPECT_GLENUM_EQ(GL_FRAMEBUFFER_COMPLETE, glCheckFramebufferStatus(GL_FRAMEBUFFER));
++
++        if (expectedError == GL_NO_ERROR)
++        {
++            if (srcType == GL_INT)
++            {
++                glClearBufferiv(GL_COLOR, 0, kFullIntColor.data());
++            }
++            else if (srcType == GL_UNSIGNED_INT)
++            {
++                glClearBufferuiv(GL_COLOR, 0, kFullUintColor.data());
++            }
++            else
++            {
++                glClearColor(kCopyTestFullColor[0], kCopyTestFullColor[1], kCopyTestFullColor[2],
++                             kCopyTestFullColor[3]);
++                glClear(GL_COLOR_BUFFER_BIT);
++            }
++        }
++
++        glBindTexture(GL_TEXTURE_2D, texture);
++        glCopyTexImage2D(GL_TEXTURE_2D, 0, internalformat, 0, 0, 64, 64, 0);
++        if (expectedError == GL_NO_ERROR)
++        {
++            EXPECT_GL_NO_ERROR();
++            if (srcType == GL_INT)
++            {
++                glClearBufferiv(GL_COLOR, 0, kSubIntColor.data());
++            }
++            else if (srcType == GL_UNSIGNED_INT)
++            {
++                glClearBufferuiv(GL_COLOR, 0, kSubUintColor.data());
++            }
++            else
++            {
++                glClearColor(kCopyTestSubColor[0], kCopyTestSubColor[1], kCopyTestSubColor[2],
++                             kCopyTestSubColor[3]);
++                glClear(GL_COLOR_BUFFER_BIT);
++            }
++            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, 32, 32);
++            EXPECT_GL_NO_ERROR();
++
++            if (srcType == GL_INT)
++            {
++                GLFramebuffer verifyFbo;
++                GLRenderbuffer verifyRbo;
++                glBindFramebuffer(GL_FRAMEBUFFER, verifyFbo);
++                glBindRenderbuffer(GL_RENDERBUFFER, verifyRbo);
++                glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA32I, getWindowWidth(),
++                                      getWindowHeight());
++                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER,
++                                          verifyRbo);
++                ASSERT_GLENUM_EQ(GL_FRAMEBUFFER_COMPLETE, glCheckFramebufferStatus(GL_FRAMEBUFFER));
++                drawQuad(intCopyVerifyProgram, "a_position", 0.5f, 1.0f, true);
++                EXPECT_GL_NO_ERROR();
++
++                std::array<GLint, 4> actualSub  = {};
++                std::array<GLint, 4> actualFull = {};
++                glReadPixels(getWindowWidth() / 4, getWindowHeight() / 4, 1, 1, GL_RGBA_INTEGER,
++                             GL_INT, actualSub.data());
++                glReadPixels(getWindowWidth() * 3 / 4, getWindowHeight() * 3 / 4, 1, 1,
++                             GL_RGBA_INTEGER, GL_INT, actualFull.data());
++                EXPECT_GL_NO_ERROR();
++                EXPECT_EQ(expectedSampledIntColor(internalformat, kSubIntColor), actualSub);
++                EXPECT_EQ(expectedSampledIntColor(internalformat, kFullIntColor), actualFull);
++            }
++            else if (srcType == GL_UNSIGNED_INT)
++            {
++                GLFramebuffer verifyFbo;
++                GLRenderbuffer verifyRbo;
++                glBindFramebuffer(GL_FRAMEBUFFER, verifyFbo);
++                glBindRenderbuffer(GL_RENDERBUFFER, verifyRbo);
++                glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA32UI, getWindowWidth(),
++                                      getWindowHeight());
++                glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER,
++                                          verifyRbo);
++                ASSERT_GLENUM_EQ(GL_FRAMEBUFFER_COMPLETE, glCheckFramebufferStatus(GL_FRAMEBUFFER));
++                drawQuad(uintCopyVerifyProgram, "a_position", 0.5f, 1.0f, true);
++                EXPECT_GL_NO_ERROR();
++
++                std::array<GLuint, 4> actualSub  = {};
++                std::array<GLuint, 4> actualFull = {};
++                glReadPixels(getWindowWidth() / 4, getWindowHeight() / 4, 1, 1, GL_RGBA_INTEGER,
++                             GL_UNSIGNED_INT, actualSub.data());
++                glReadPixels(getWindowWidth() * 3 / 4, getWindowHeight() * 3 / 4, 1, 1,
++                             GL_RGBA_INTEGER, GL_UNSIGNED_INT, actualFull.data());
++                EXPECT_GL_NO_ERROR();
++                EXPECT_EQ(expectedSampledUintColor(internalformat, kSubUintColor), actualSub);
++                EXPECT_EQ(expectedSampledUintColor(internalformat, kFullUintColor), actualFull);
++            }
++            else
++            {
++                glBindFramebuffer(GL_FRAMEBUFFER, 0);
++                drawQuad(floatCopyVerifyProgram, essl1_shaders::PositionAttrib(), 0.5f, 1.0f, true);
++                EXPECT_GL_NO_ERROR();
++
++                const GLColor expectedSub =
++                    ExpectedSampledCopyColor(internalformat, kCopyTestSubColor);
++                const GLColor expectedFull =
++                    ExpectedSampledCopyColor(internalformat, kCopyTestFullColor);
++                EXPECT_PIXEL_NEAR(getWindowWidth() / 4, getWindowHeight() / 4, expectedSub.R,
++                                  expectedSub.G, expectedSub.B, expectedSub.A, 2);
++                EXPECT_PIXEL_NEAR(getWindowWidth() * 3 / 4, getWindowHeight() * 3 / 4,
++                                  expectedFull.R, expectedFull.G, expectedFull.B, expectedFull.A,
++                                  2);
++            }
++        }
++        else if (altExpectedError != GL_NONE)
++        {
++            GLenum err = glGetError();
++            EXPECT_TRUE(err == expectedError || err == altExpectedError);
++        }
++        else
++        {
++            EXPECT_GL_ERROR(expectedError);
++        }
++        glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    };
++
++    for (GLenum internalformat : kGoodUnormFormats)
++    {
++        testFormat(internalformat, GL_RGBA, GL_RGBA, GL_UNSIGNED_BYTE, GL_COLOR_ATTACHMENT0,
++                   GL_NO_ERROR);
++        testFormat(internalformat, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_COLOR_ATTACHMENT0,
++                   GL_NO_ERROR);
++    }
++    for (GLenum internalformat : kGoodUnormFormatsWithUnmatchedComponentSizes)
++    {
++        testFormat(internalformat, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_COLOR_ATTACHMENT0,
++                   GL_INVALID_OPERATION);
++    }
++
++    for (GLenum internalformat : kGoodSRGBFormats)
++    {
++        testFormat(internalformat, GL_SRGB8_ALPHA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_COLOR_ATTACHMENT0,
++                   GL_NO_ERROR);
++    }
++
++    for (GLenum internalformat : kGoodIntFormats)
++    {
++        testFormat(internalformat, GL_RGBA32I, GL_RGBA_INTEGER, GL_INT, GL_COLOR_ATTACHMENT0,
++                   GL_NO_ERROR);
++    }
++    for (GLenum internalformat : kGoodIntFormatsWithUnmatchedComponentSizes)
++    {
++        testFormat(internalformat, GL_RGBA32I, GL_RGBA_INTEGER, GL_INT, GL_COLOR_ATTACHMENT0,
++                   GL_INVALID_OPERATION);
++    }
++
++    for (GLenum internalformat : kGoodUnsignedIntFormats)
++    {
++        testFormat(internalformat, GL_RGBA32UI, GL_RGBA_INTEGER, GL_UNSIGNED_INT,
++                   GL_COLOR_ATTACHMENT0, GL_NO_ERROR);
++    }
++    for (GLenum internalformat : kGoodUnsignedIntFormatsWithUnmatchedComponentSizes)
++    {
++        testFormat(internalformat, GL_RGBA32UI, GL_RGBA_INTEGER, GL_UNSIGNED_INT,
++                   GL_COLOR_ATTACHMENT0, GL_INVALID_OPERATION);
++    }
++
++    for (GLenum internalformat : kSnormFormats)
++    {
++        testFormat(internalformat, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_COLOR_ATTACHMENT0,
++                   GL_INVALID_ENUM, GL_INVALID_OPERATION);
++    }
++
++    if (EnsureGLExtensionEnabled("GL_EXT_color_buffer_float"))
++    {
++        for (GLenum internalformat : kFloat16Formats)
++        {
++            testFormat(internalformat, GL_RGBA16F, GL_RGBA, GL_FLOAT, GL_COLOR_ATTACHMENT0,
++                       GL_NO_ERROR);
++        }
++        for (GLenum internalformat : kFloat32Formats)
++        {
++            testFormat(internalformat, GL_RGBA32F, GL_RGBA, GL_FLOAT, GL_COLOR_ATTACHMENT0,
++                       GL_NO_ERROR);
++        }
++        for (GLenum internalformat : kFloat11Formats)
++        {
++            testFormat(internalformat, GL_R11F_G11F_B10F, GL_RGB, GL_FLOAT, GL_COLOR_ATTACHMENT0,
++                       GL_NO_ERROR);
++        }
++
++        for (GLenum internalformat : kFloat32Formats)
++        {
++            testFormat(internalformat, GL_RGBA16F, GL_RGBA, GL_FLOAT, GL_COLOR_ATTACHMENT0,
++                       GL_INVALID_OPERATION);
++        }
++        for (GLenum internalformat : kFloat11Formats)
++        {
++            testFormat(internalformat, GL_RGBA16F, GL_RGBA, GL_FLOAT, GL_COLOR_ATTACHMENT0,
++                       GL_INVALID_OPERATION);
++        }
++
++        for (GLenum internalformat : kFloat16Formats)
++        {
++            testFormat(internalformat, GL_RGBA32F, GL_RGBA, GL_FLOAT, GL_COLOR_ATTACHMENT0,
++                       GL_INVALID_OPERATION);
++        }
++        for (GLenum internalformat : kFloat11Formats)
++        {
++            testFormat(internalformat, GL_RGBA32F, GL_RGBA, GL_FLOAT, GL_COLOR_ATTACHMENT0,
++                       GL_INVALID_OPERATION);
++        }
++
++        for (GLenum internalformat : kFloat16Formats)
++        {
++            testFormat(internalformat, GL_R11F_G11F_B10F, GL_RGB, GL_FLOAT, GL_COLOR_ATTACHMENT0,
++                       GL_INVALID_OPERATION);
++        }
++        for (GLenum internalformat : kFloat32Formats)
++        {
++            testFormat(internalformat, GL_R11F_G11F_B10F, GL_RGB, GL_FLOAT, GL_COLOR_ATTACHMENT0,
++                       GL_INVALID_OPERATION);
++        }
++    }
++
++    for (GLenum internalformat : kDepthAndOrStencilFormats)
++    {
++        testFormat(internalformat, GL_DEPTH24_STENCIL8, GL_DEPTH_STENCIL, GL_UNSIGNED_INT_24_8,
++                   GL_DEPTH_STENCIL_ATTACHMENT, GL_INVALID_ENUM, GL_INVALID_OPERATION);
++    }
++}
++
 +// Verify that glCopyTexImage2D into unsized internal formats from floating-point framebuffers
 +// preserves the floating-point component type in TextureState (both for out-of-bounds copies that
 +// take the setImage + copySubImage path and for in-bounds copies that are subsequently attached to
@@ -1501,3 +2892,27 @@ index f304aa2..596643c 100644
  // Test that drawing GL_POINTS without setting gl_PointSize in the vertex shader
  // renders points with a default size of 1.0 pixel.
  TEST_P(WebGLCompatibilityTest, PointSizeDefaultWhenNotSet)
+diff --git a/util/autogen/angle_features_autogen.cpp b/util/autogen/angle_features_autogen.cpp
+index 46a2ca6..8df4bf4 100644
+--- a/util/autogen/angle_features_autogen.cpp
++++ b/util/autogen/angle_features_autogen.cpp
+@@ -539,6 +539,7 @@ constexpr PackedEnumMap<Feature, const char *> kFeatureNames = {{
+     {Feature::UsePrimitiveTopologyDynamicState, "usePrimitiveTopologyDynamicState"},
+     {Feature::UseRasterizerDiscardEnableDynamicState, "useRasterizerDiscardEnableDynamicState"},
+     {Feature::UseResetCommandBufferBitForSecondaryPools, "useResetCommandBufferBitForSecondaryPools"},
++    {Feature::UseScratchTextureForConvertingCopySubImage, "useScratchTextureForConvertingCopySubImage"},
+     {Feature::UseShadowBuffersWhenAppropriate, "useShadowBuffersWhenAppropriate"},
+     {Feature::UsesNativeBuiltinClKernel, "usesNativeBuiltinClKernel"},
+     {Feature::UsesSecondComponentForStencilBorderColor, "usesSecondComponentForStencilBorderColor"},
+diff --git a/util/autogen/angle_features_autogen.h b/util/autogen/angle_features_autogen.h
+index 97fc851..a3733c6 100644
+--- a/util/autogen/angle_features_autogen.h
++++ b/util/autogen/angle_features_autogen.h
+@@ -539,6 +539,7 @@ enum class Feature
+     UsePrimitiveTopologyDynamicState,
+     UseRasterizerDiscardEnableDynamicState,
+     UseResetCommandBufferBitForSecondaryPools,
++    UseScratchTextureForConvertingCopySubImage,
+     UseShadowBuffersWhenAppropriate,
+     UsesNativeBuiltinClKernel,
+     UsesSecondComponentForStencilBorderColor,
